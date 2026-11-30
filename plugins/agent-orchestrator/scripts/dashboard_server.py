@@ -151,10 +151,7 @@ class DashboardState:
             current = cached[1]
         if not current.get("is_git"):
             return None
-        return sorted(
-            jobs.status_paths(current.get("status", []))
-            - jobs.status_paths(baseline.get("status", []))
-        )
+        return sorted(jobs.changed_paths(Path(canonical), baseline, current))
 
     def job(self, path: Path) -> tuple[dict, dict]:
         status = jobs.get_status(path)

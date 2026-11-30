@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Fix scope enforcement for `--allow-dirty` launches: the baseline now hashes every already-dirty
+  path, so a worker editing or reverting a pre-existing dirty file (including one under
+  `--deny-path`) is detected instead of being hidden by the baseline's path set.
+- Parse `git status --porcelain=v1 -z` so paths with spaces or non-ASCII characters match
+  allow/deny patterns exactly, and include the source path of staged renames so moving a file out
+  of a denied path is reported. Legacy job baselines remain readable.
+
 ## 0.7.1 - 2026-09-14
 
 - Treat an explicit Agent Orchestrator invocation as a request for a native Codex persistent goal,

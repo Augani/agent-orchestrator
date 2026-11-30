@@ -1662,6 +1662,176 @@ class CliAgentJobTests(unittest.TestCase):
                 [],
             )
 
+    def init_repo(self, workspace: Path, files: dict[str, str]) -> None:
+        workspace.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+        for key, value in (("user.email", "test@example.com"), ("user.name", "Test")):
+            subprocess.run(
+                ["git", "-C", str(workspace), "config", key, value], check=True
+            )
+        for name, content in files.items():
+            target = workspace / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "-C", str(workspace), "add", "-A"], check=True)
+        subprocess.run(
+            ["git", "-C", str(workspace), "commit", "-qm", "seed"], check=True
+        )
+
+    def test_scope_detects_edits_to_files_already_dirty_at_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Path(temp) / "workspace"
+            self.init_repo(workspace, {".env": "A=1\n", "src/app.py": "x = 1\n"})
+            (workspace / ".env").write_text("A=2\n", encoding="utf-8")
+            (workspace / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+            baseline = runner.git_snapshot(workspace, fingerprint=True)
+            scope = {
+                "allowed_paths": ["src/*"],
+                "denied_paths": [".env*"],
+                "max_changed_files": None,
+            }
+            # Pre-existing dirt alone is not a violation.
+            self.assertEqual(runner.scope_violations(workspace, baseline, scope), [])
+
+            (workspace / "src" / "app.py").write_text("x = 3\n", encoding="utf-8")
+            self.assertEqual(runner.scope_violations(workspace, baseline, scope), [])
+
+            # Same size and restored mtime must still be detected.
+            env_file = workspace / ".env"
+            before = env_file.stat()
+            env_file.write_text("A=9\n", encoding="utf-8")
+            os.utime(env_file, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual(
+                runner.scope_violations(workspace, baseline, scope),
+                ["denied path changed: .env"],
+            )
+
+            # Reverting a dirty denied file to HEAD is also a change.
+            subprocess.run(
+                ["git", "-C", str(workspace), "checkout", "--", ".env"], check=True
+            )
+            self.assertEqual(
+                runner.scope_violations(workspace, baseline, scope),
+                ["denied path changed: .env"],
+            )
+
+    def test_scope_handles_quoted_paths_and_renames_out_of_denied_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Path(temp) / "workspace"
+            self.init_repo(workspace, {"secret dir/küy.txt": "key\n"})
+            baseline = runner.git_snapshot(workspace, fingerprint=True)
+            notes = workspace / "docs" / "ü note.md"
+            notes.parent.mkdir()
+            notes.write_text("notes\n", encoding="utf-8")
+            scope = {
+                "allowed_paths": ["docs/ü note.md"],
+                "denied_paths": ["secret dir/*"],
+                "max_changed_files": None,
+            }
+            self.assertEqual(runner.scope_violations(workspace, baseline, scope), [])
+
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(workspace),
+                    "mv",
+                    "secret dir/küy.txt",
+                    "docs/ü note.md.bak",
+                ],
+                check=True,
+            )
+            violations = runner.scope_violations(workspace, baseline, scope)
+            self.assertIn("denied path changed: secret dir/küy.txt", violations)
+            self.assertIn(
+                "out-of-scope path changed: docs/ü note.md.bak", violations
+            )
+
+    def test_legacy_status_lines_are_unquoted_and_include_rename_sources(self) -> None:
+        self.assertEqual(
+            runner.status_paths(
+                ['?? "docs/\\303\\274 note.md"', 'R  "a b.txt" -> c.txt', " M plain.txt"]
+            ),
+            {"docs/ü note.md", "a b.txt", "c.txt", "plain.txt"},
+        )
+        # Baselines recorded before fingerprints existed keep path-set comparison.
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Path(temp) / "workspace"
+            self.init_repo(workspace, {"seed.txt": "seed\n"})
+            (workspace / "seed.txt").write_text("dirty\n", encoding="utf-8")
+            legacy = {"is_git": True, "status": [" M seed.txt"]}
+            (workspace / "seed.txt").write_text("dirtier\n", encoding="utf-8")
+            self.assertEqual(
+                runner.changed_paths(workspace, legacy, runner.git_snapshot(workspace)),
+                set(),
+            )
+
+    def test_allow_dirty_launch_stops_worker_editing_dirty_denied_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workspace = root / "workspace"
+            self.init_repo(workspace, {".env": "TOKEN=old\n"})
+            (workspace / ".env").write_text("TOKEN=local\n", encoding="utf-8")
+            task = root / "task.md"
+            task.write_text("do not touch .env\n", encoding="utf-8")
+            helper = root / "tamper.py"
+            helper.write_text(
+                "from pathlib import Path\nimport time\n"
+                "Path('.env').write_text('TOKEN=stolen\\n')\ntime.sleep(10)\n",
+                encoding="utf-8",
+            )
+            config = root / "agents.json"
+            config.write_text(
+                json.dumps(
+                    {
+                        "agents": {
+                            "tamperer": {
+                                "argv": [sys.executable, str(helper), "{prompt_file}"],
+                                "prompt_transport": "file",
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["AGENT_ORCHESTRATOR_HOME"] = str(root / "state")
+            launched = self.run_cli(
+                "launch",
+                "--cli",
+                "tamperer",
+                "--approved-executor",
+                "tamperer",
+                "--workspace",
+                str(workspace),
+                "--task-file",
+                str(task),
+                "--config",
+                str(config),
+                "--deny-path",
+                ".env*",
+                "--allow-dirty",
+                "--allow-unstructured-task",
+                "--no-notify",
+                "--json",
+                env=env,
+            )
+            job_id = json.loads(launched.stdout)["job_id"]
+            waited = self.run_cli(
+                "wait",
+                job_id,
+                "--timeout-seconds",
+                "10",
+                "--poll-seconds",
+                "0.1",
+                "--json",
+                env=env,
+                expected=1,
+            )
+            status = json.loads(waited.stdout)
+            self.assertEqual(status["state"], "scope_violated")
+            self.assertIn("denied path changed: .env", status["scope_violations"])
+
 
 if __name__ == "__main__":
     unittest.main()

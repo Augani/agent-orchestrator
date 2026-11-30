@@ -198,6 +198,8 @@ For multiple workers, assign a short `--group` and distinct `--role` to every jo
 roles in separate worktrees. Use `--depends-on` for ordered work; never let two jobs write the same
 workspace unless their file scopes are provably disjoint and the user accepts the risk. Pass
 `--allow-path`, `--deny-path`, and `--max-changed-files` so the runner can stop obvious scope drift.
+With `--allow-dirty`, the launch baseline also hashes every pre-existing dirty path, so a worker
+editing or reverting one of those files is still checked against the same scope rules.
 
 ## Launch and monitor
 

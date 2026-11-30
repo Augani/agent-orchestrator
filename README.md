@@ -236,6 +236,8 @@ python3 plugins/agent-orchestrator/scripts/cli_agent_job.py preferences \
 ```
 
 Project mode does not weaken writer locks, dirty-worktree baselines, scope limits, or review gates.
+The baseline records a content hash for every file that is already dirty, so further edits to those
+files (or reverting them) still count as worker changes for `--allow-path` and `--deny-path` checks.
 
 ## Resolve and lock the executor pool
 

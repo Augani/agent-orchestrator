@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import codecs
 import fnmatch
 import fcntl
 from contextlib import contextmanager
@@ -15,6 +16,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -1611,7 +1613,79 @@ def build_command(
     return command, profile["prompt_transport"]
 
 
-def git_snapshot(workspace: Path) -> dict[str, Any]:
+def parse_porcelain_z(output: str) -> list[dict[str, str]]:
+    """Parse `git status --porcelain=v1 -z`, which never quotes or escapes paths."""
+    fields = output.split("\0")
+    entries: list[dict[str, str]] = []
+    index = 0
+    while index < len(fields):
+        record = fields[index]
+        index += 1
+        if len(record) < 4:
+            continue
+        entry = {"xy": record[:2], "path": record[3:]}
+        if ("R" in entry["xy"] or "C" in entry["xy"]) and index < len(fields):
+            # Renames and copies are followed by a separate source-path field.
+            entry["orig_path"] = fields[index]
+            index += 1
+        entries.append(entry)
+    return entries
+
+
+_FINGERPRINT_CACHE: dict[tuple[str, int, int, int, int, int], str] = {}
+
+
+def path_fingerprint(workspace: Path, relative: str) -> str | None:
+    """Identify a worktree path's current content without following symlinks.
+
+    Digests are cached by inode, size, mtime, and ctime. ctime changes on every write and
+    cannot be restored by an ordinary process, so a cached digest is never reused after an
+    edit that preserves size and mtime.
+    """
+    target = workspace / relative
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "unreadable"
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            link = os.readlink(target)
+        except OSError:
+            return "unreadable"
+        return "symlink:" + hashlib.sha256(os.fsencode(link)).hexdigest()
+    if stat.S_ISDIR(info.st_mode):
+        return "directory"
+    if not stat.S_ISREG(info.st_mode):
+        return f"special:{stat.S_IFMT(info.st_mode):o}"
+    key = (
+        str(target),
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+    cached = _FINGERPRINT_CACHE.get(key)
+    if cached:
+        return cached
+    digest = hashlib.sha256()
+    try:
+        with target.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return "unreadable"
+    value = "sha256:" + digest.hexdigest()
+    if len(_FINGERPRINT_CACHE) >= 4096:
+        _FINGERPRINT_CACHE.clear()
+    _FINGERPRINT_CACHE[key] = value
+    return value
+
+
+def git_snapshot(workspace: Path, fingerprint: bool = False) -> dict[str, Any]:
+    """Record git state; `fingerprint` also hashes every already-dirty path for baselines."""
     check = subprocess.run(
         ["git", "-C", str(workspace), "rev-parse", "--is-inside-work-tree"],
         capture_output=True,
@@ -1635,32 +1709,89 @@ def git_snapshot(workspace: Path) -> dict[str, Any]:
             str(workspace),
             "status",
             "--porcelain=v1",
+            "-z",
             "--untracked-files=all",
         ],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="surrogateescape",
         timeout=15,
         check=False,
     )
     if status.returncode != 0:
         raise RunnerError(f"Could not inspect git status: {status.stderr.strip()}")
-    lines = status.stdout.splitlines()
-    return {
+    entries = parse_porcelain_z(status.stdout)
+    snapshot: dict[str, Any] = {
         "is_git": True,
         "head": head.stdout.strip() if head.returncode == 0 else None,
-        "dirty": bool(lines),
-        "status": lines,
+        "dirty": bool(entries),
+        # Human-readable lines; `entries` is authoritative for path comparisons.
+        "status": [
+            f"{entry['xy']} {entry['orig_path']} -> {entry['path']}"
+            if "orig_path" in entry
+            else f"{entry['xy']} {entry['path']}"
+            for entry in entries
+        ],
+        "entries": entries,
     }
+    if fingerprint:
+        snapshot["fingerprints"] = {
+            path: path_fingerprint(workspace, path) for path in snapshot_paths(snapshot)
+        }
+    return snapshot
+
+
+def unquote_status_path(value: str) -> str:
+    """Undo git's C-style quoting in legacy non `-z` porcelain lines."""
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        try:
+            raw = codecs.escape_decode(value[1:-1].encode("utf-8"))[0]
+            return raw.decode("utf-8", "surrogateescape")
+        except (UnicodeError, ValueError):
+            return value[1:-1]
+    return value
 
 
 def status_paths(status_lines: list[str]) -> set[str]:
+    """Paths from legacy porcelain lines, including both sides of a rename."""
     paths: set[str] = set()
     for line in status_lines:
         value = line[3:] if len(line) > 3 else line
         if " -> " in value:
-            value = value.split(" -> ", 1)[1]
-        paths.add(value.strip('"'))
+            source, value = value.split(" -> ", 1)
+            paths.add(unquote_status_path(source))
+        paths.add(unquote_status_path(value))
     return paths
+
+
+def snapshot_paths(snapshot: dict[str, Any]) -> set[str]:
+    entries = snapshot.get("entries")
+    if not isinstance(entries, list):
+        return status_paths(snapshot.get("status", []))
+    paths: set[str] = set()
+    for entry in entries:
+        paths.add(entry["path"])
+        if entry.get("orig_path"):
+            paths.add(entry["orig_path"])
+    return paths
+
+
+def changed_paths(
+    workspace: Path, baseline: dict[str, Any], current: dict[str, Any]
+) -> set[str]:
+    """Paths changed since the baseline, including edits to files that were already dirty."""
+    current_paths = snapshot_paths(current)
+    baseline_paths = snapshot_paths(baseline)
+    changed = current_paths - baseline_paths
+    fingerprints = baseline.get("fingerprints")
+    if isinstance(fingerprints, dict):
+        for path in baseline_paths:
+            if path not in current_paths:
+                # Reverted to HEAD or committed since launch: its content changed.
+                changed.add(path)
+            elif path_fingerprint(workspace, path) != fingerprints.get(path):
+                changed.add(path)
+    return changed
 
 
 def scope_violations(
@@ -1674,10 +1805,7 @@ def scope_violations(
         return []
     if not baseline.get("is_git"):
         return []
-    current = git_snapshot(workspace)
-    changed = status_paths(current.get("status", [])) - status_paths(
-        baseline.get("status", [])
-    )
+    changed = changed_paths(workspace, baseline, git_snapshot(workspace))
     allowed = scope.get("allowed_paths", [])
     denied = scope.get("denied_paths", [])
     violations: list[str] = []
@@ -2975,7 +3103,7 @@ def command_launch(args: argparse.Namespace) -> int:
             + ", ".join(active)
             + ". Use a separate worktree or explicitly pass --allow-concurrent-workspace."
         )
-    snapshot = git_snapshot(workspace)
+    snapshot = git_snapshot(workspace, fingerprint=True)
     if snapshot["dirty"] and not args.allow_dirty:
         raise RunnerError(
             "Workspace has uncommitted changes; use a clean worktree or pass --allow-dirty after recording the baseline"
@@ -3701,10 +3829,9 @@ def dashboard_rows(group: str | None, limit: int) -> list[dict[str, Any]]:
             status = get_status(path)
             if group and status.get("group") != group:
                 continue
-            current = git_snapshot(Path(status["workspace"]))
-            baseline = status.get("git_baseline", {})
-            changed = status_paths(current.get("status", [])) - status_paths(
-                baseline.get("status", [])
+            workspace = Path(status["workspace"])
+            changed = changed_paths(
+                workspace, status.get("git_baseline", {}), git_snapshot(workspace)
             )
             last_event = status.get("last_event") or {}
             rows.append(
